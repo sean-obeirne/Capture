@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Capture</string>
+
+    <!-- Main screen UI strings -->
+    <string name="hint_tap_to_record">Tap to record</string>
+    <string name="status_recording">Recording…</string>
+    <string name="status_transcribing">Transcribing…</string>
+
+    <!-- Actions -->
+    <string name="action_record_again">Record again</string>
+    <string name="action_try_again">Try again</string>
+</resources>

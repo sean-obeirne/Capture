@@ -1,0 +1,6 @@
+<resources>
+    <!-- Base application theme – delegates to the Compose CaptureTheme for all UI.
+         Using android:Theme.Material.NoTitleBar avoids a dependency on the View-based
+         Material Components library; Compose handles everything past the window chrome. -->
+    <style name="Theme.Capture" parent="android:Theme.Material.NoTitleBar" />
+</resources>
