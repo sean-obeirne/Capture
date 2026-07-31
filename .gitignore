@@ -6,7 +6,7 @@
 *.aab
 
 # Bundled Whisper speech model (large binary; download separately)
-app/src/main/assets/models/
+app/src/main/assets/
 
 # Vendored whisper.cpp native source (re-clone; too large for the repo)
 app/src/main/cpp/whisper.cpp/
