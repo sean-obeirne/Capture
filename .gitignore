@@ -5,8 +5,11 @@
 *.ap_
 *.aab
 
-# Bundled Vosk speech model (large binary; download separately)
-app/src/main/assets/model-en-us/
+# Bundled Whisper speech model (large binary; download separately)
+app/src/main/assets/models/
+
+# Vendored whisper.cpp native source (re-clone; too large for the repo)
+app/src/main/cpp/whisper.cpp/
 
 # Files for the ART/Dalvik VM
 *.dex

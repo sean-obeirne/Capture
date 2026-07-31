@@ -60,6 +60,7 @@ again, and see your words on screen. No accounts. No cloud. No extras.
 | 3 | Transcription: display final recognised text after stopping | ✅ Done |
 | 4 | Usability & bug-fixes: copy to clipboard, accessibility label, graceful mic-permission handling, no-speech no longer errors | ✅ Done |
 | 5 | Offline transcription engine swapped from `SpeechRecognizer` to **Vosk** (bundled model, continuous streaming, no beeps, handles long dictation) | ✅ Done |
+| 6 | Transcription upgraded to **Whisper** (whisper.cpp, `small.en` model, native NDK build): record raw audio then transcribe on stop, with punctuation & capitalisation | ✅ Done |
 ---
 
 ## How to Test on Your Phone (Milestone 1–3)
@@ -111,6 +112,30 @@ speak, with no beeps and no cloud. The small English model
 > <https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip> and
 > unzip its contents into `app/src/main/assets/model-en-us/`.
 
+### Why Whisper replaced Vosk (Milestone 6)
+
+Vosk's small model was fast and truly streaming, but its accuracy was poor and
+it produced raw lowercase text with no punctuation. Whisper (via **whisper.cpp**)
+is far more accurate and adds punctuation and capitalisation, so the output reads
+like real writing. Whisper is **not** streaming — it transcribes a finished clip
+in one pass — which suits Capture's "tap, speak, tap, read" flow: we capture raw
+16 kHz PCM with `AudioRecord` while recording, then run Whisper once on stop.
+
+**Native build:** whisper.cpp + ggml are compiled from source via the NDK/CMake.
+The source is vendored (git-ignored) at `app/src/main/cpp/whisper.cpp`; the JNI
+shim and CMake config live in `app/src/main/cpp`; the Kotlin wrapper is under
+`com.whispercpp.whisper`. Native code is forced to build with
+`-DCMAKE_BUILD_TYPE=Release` even in debug APKs so inference isn't crippled.
+Only `arm64-v8a` is built.
+
+**Model:** `ggml-small.en.bin` (~465 MB) in `app/src/main/assets/models/`
+(git-ignored). Re-download on a fresh clone from
+<https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin>.
+Swappable for `ggml-medium.en.bin` (better, slower) by changing `MODEL_ASSET`.
+
+**Toolchain:** requires NDK (`27.2.12479018`) and CMake (`3.22.1`), installed via
+`sdkmanager` in `~/applications/Android/Sdk`.
+
 ---
 
-*Last updated: Milestone 5 – Vosk offline transcription*
+*Last updated: Milestone 6 – Whisper offline transcription*
