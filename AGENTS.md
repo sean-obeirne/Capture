@@ -58,7 +58,8 @@ again, and see your words on screen. No accounts. No cloud. No extras.
 | 1 | Scaffold: Gradle project, single Activity, Compose theme, circular Record button | ✅ Done |
 | 2 | Audio recording: `SpeechRecognizer` live capture + elapsed timer | ✅ Done |
 | 3 | Transcription: display final recognised text after stopping | ✅ Done |
-
+| 4 | Usability & bug-fixes: copy to clipboard, accessibility label, graceful mic-permission handling, no-speech no longer errors | ✅ Done |
+| 5 | Offline transcription engine swapped from `SpeechRecognizer` to **Vosk** (bundled model, continuous streaming, no beeps, handles long dictation) | ✅ Done |
 ---
 
 ## How to Test on Your Phone (Milestone 1–3)
@@ -96,6 +97,20 @@ A future milestone can add optional audio saving if requested.
 `AndroidViewModel` provides `getApplication<Application>()` safely across
 configuration changes (e.g. screen rotation) without leaking the Activity.
 
+### Why Vosk replaced `SpeechRecognizer` (Milestone 5)
+
+Android's `SpeechRecognizer` is built for short, single-utterance commands. It
+auto-ends on silence, plays a system tone on every restart, and drops audio
+between restarts — unusable for continuous dictation. Vosk is an offline
+streaming recogniser: it reads the mic continuously and emits results as you
+speak, with no beeps and no cloud. The small English model
+(`vosk-model-small-en-us`, ~40 MB) is bundled in `app/src/main/assets/model-en-us`.
+
+> **Note:** the model is git-ignored (too large for the repo). After a fresh
+> clone, re-download it from
+> <https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip> and
+> unzip its contents into `app/src/main/assets/model-en-us/`.
+
 ---
 
-*Last updated: initial scaffold*
+*Last updated: Milestone 5 – Vosk offline transcription*

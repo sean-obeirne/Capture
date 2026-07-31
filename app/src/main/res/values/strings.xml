@@ -9,4 +9,17 @@
     <!-- Actions -->
     <string name="action_record_again">Record again</string>
     <string name="action_try_again">Try again</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_open_settings">Open settings</string>
+
+    <!-- Clipboard -->
+    <string name="clipboard_label">Capture transcript</string>
+    <string name="toast_copied">Copied to clipboard</string>
+
+    <!-- Permission -->
+    <string name="permission_needed">Capture needs microphone access to hear you. Enable it in Settings.</string>
+
+    <!-- Accessibility -->
+    <string name="cd_record">Start recording</string>
+    <string name="cd_stop">Stop recording</string>
 </resources>

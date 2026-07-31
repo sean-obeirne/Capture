@@ -1,7 +1,11 @@
 package com.capture.app.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -15,6 +19,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,6 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -67,11 +74,19 @@ fun CaptureScreen(
     val context = LocalContext.current
 
     // Permission launcher – requests RECORD_AUDIO and starts recording if granted.
+    // If the user denies it (including "Don't ask again"), show a message pointing
+    // them to Settings instead of silently doing nothing.
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
             viewModel.startRecording()
+        } else {
+            Toast.makeText(
+                context,
+                context.getString(R.string.permission_needed),
+                Toast.LENGTH_LONG,
+            ).show()
         }
     }
 
@@ -117,9 +132,14 @@ fun CaptureScreen(
             }
 
             // ── Record / Stop button ───────────────────────────────────────
+            val isRecording = state is RecordingState.Recording
+            val buttonLabel = stringResource(
+                if (isRecording) R.string.cd_stop else R.string.cd_record
+            )
             RecordButton(
-                isRecording = state is RecordingState.Recording,
+                isRecording = isRecording,
                 isEnabled = state !is RecordingState.Transcribing,
+                contentDescription = buttonLabel,
                 onClick = ::onRecordButtonTapped,
             )
 
@@ -164,8 +184,13 @@ fun CaptureScreen(
                         )
                     }
                     Spacer(modifier = Modifier.height(16.dp))
-                    TextButton(onClick = { viewModel.reset() }) {
-                        Text(stringResource(R.string.action_record_again))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { copyToClipboard(context, currentState.transcript) }) {
+                            Text(stringResource(R.string.action_copy))
+                        }
+                        TextButton(onClick = { viewModel.reset() }) {
+                            Text(stringResource(R.string.action_record_again))
+                        }
                     }
                 }
 
@@ -197,6 +222,7 @@ fun CaptureScreen(
 private fun RecordButton(
     isRecording: Boolean,
     isEnabled: Boolean,
+    contentDescription: String,
     onClick: () -> Unit,
 ) {
     // Subtle pulse animation while recording so the user knows Capture is alive.
@@ -221,10 +247,19 @@ private fun RecordButton(
         ),
         modifier = Modifier
             .size(140.dp)
-            .scale(if (isRecording) pulseScale else 1f),
+            .scale(if (isRecording) pulseScale else 1f)
+            .semantics { this.contentDescription = contentDescription },
     ) {
         // Intentionally empty – the shape and colour communicate everything.
     }
+}
+
+/** Copies [text] to the system clipboard and shows a brief confirmation toast. */
+private fun copyToClipboard(context: Context, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val label = context.getString(R.string.clipboard_label)
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, R.string.toast_copied, Toast.LENGTH_SHORT).show()
 }
 
 /** Formats an elapsed-second count as MM:SS (e.g. "03:07"). */

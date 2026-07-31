@@ -5,6 +5,9 @@
 *.ap_
 *.aab
 
+# Bundled Vosk speech model (large binary; download separately)
+app/src/main/assets/model-en-us/
+
 # Files for the ART/Dalvik VM
 *.dex
 

@@ -1,11 +1,6 @@
 package com.capture.app
 
 import android.app.Application
-import android.content.Intent
-import android.os.Bundle
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -14,6 +9,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
 
 /**
  * All recording states Capture can be in.
@@ -25,12 +26,12 @@ sealed class RecordingState {
     /** Nothing happening yet (or the user reset after a session). */
     data object Idle : RecordingState()
 
-    /** Microphone is live; speech recognizer is listening. */
+    /** Microphone is live; Vosk is transcribing continuously. */
     data object Recording : RecordingState()
 
     /**
-     * User tapped Stop; we're waiting for the recognition engine to deliver its
-     * final result. Shows a brief spinner in the UI.
+     * User tapped Stop; we're waiting for Vosk to deliver its final result.
+     * Shows a brief spinner in the UI.
      */
     data object Transcribing : RecordingState()
 
@@ -44,20 +45,25 @@ sealed class RecordingState {
 /**
  * [CaptureViewModel] owns all recording logic so the UI stays stateless.
  *
- * **Why AndroidViewModel?**
- * We need the application [Context] to create a [SpeechRecognizer]. [AndroidViewModel]
- * gives us that without leaking an Activity reference.
+ * **Why Vosk instead of Android's SpeechRecognizer?**
+ * Android's built-in [android.speech.SpeechRecognizer] is designed for short,
+ * single-utterance commands. It auto-ends on silence, plays a system tone on
+ * every restart, and drops audio between restarts – useless for continuous
+ * dictation. Vosk is an offline streaming recogniser: it reads the microphone
+ * continuously and emits results as you speak, with no beeps and no cloud.
  *
- * **How transcription works (no cloud, no login)**
- * Android's built-in [SpeechRecognizer] delegates to the device's ASR engine
- * (usually Google's on-device model). Setting [RecognizerIntent.EXTRA_PREFER_OFFLINE]
- * to `true` asks the engine to avoid the network. Partial results arrive while
- * the user is still speaking; the final result is delivered when recognition ends.
+ * **How it works**
+ * 1. On startup we unpack the bundled model from `assets/model-en-us` into the
+ *    app's private storage (one-time copy) and load it into a [Model].
+ * 2. [SpeechService] owns an `AudioRecord` at 16 kHz and streams frames into a
+ *    [Recognizer]. As Vosk finalises each chunk it calls [onResult]; live
+ *    guesses arrive via [onPartialResult]; the last chunk arrives via
+ *    [onFinalResult] after [SpeechService.stop].
+ * 3. We stitch every finalised chunk into [accumulatedText] so a long, pause-
+ *    filled session comes out as one continuous transcript.
  *
- * **Important thread constraint**
- * [SpeechRecognizer] must be created and used on the **main thread**. Because
- * [viewModelScope] defaults to `Dispatchers.Main.immediate`, every coroutine
- * launched here already satisfies that requirement.
+ * **Offline & private**: no network permission, no accounts. The model lives in
+ * the APK.
  */
 class CaptureViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -67,53 +73,114 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
     private val _elapsedSeconds = MutableStateFlow(0)
     val elapsedSeconds: StateFlow<Int> = _elapsedSeconds.asStateFlow()
 
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
     private var timerJob: Job? = null
 
-    /** Accumulates partial recognition text while recording is in progress. */
-    private var partialText = ""
+    /** Text finalised from previous chunks in the current recording session. */
+    private var accumulatedText = ""
+
+    /** Set if the user taps Record before the model has finished loading. */
+    private var startWhenModelReady = false
+
+    /** Guards against kicking off a second model unpack while one is in flight. */
+    private var isLoadingModel = false
+
+    init {
+        loadModel()
+    }
 
     // ── Public API ──────────────────────────────────────────────────────────
 
     /**
-     * Called when the user taps the Record button from [RecordingState.Idle].
-     * Resets transient state then starts both the timer and the speech recognizer.
+     * Called when the user taps the Record button from an idle-ish state.
+     * If the model is still loading we remember the intent and start as soon as
+     * it is ready; otherwise we begin listening immediately.
      */
     fun startRecording() {
-        if (_state.value != RecordingState.Idle) return
-        partialText = ""
+        if (_state.value == RecordingState.Recording ||
+            _state.value == RecordingState.Transcribing
+        ) return
+
+        accumulatedText = ""
         _elapsedSeconds.value = 0
-        _state.value = RecordingState.Recording
-        startTimer()
-        startSpeechRecognizer()
+
+        val loadedModel = model
+        if (loadedModel == null) {
+            // Model not ready yet – show a spinner and start automatically once it is.
+            // If a previous load failed (or hasn't started), kick one off now so we
+            // don't sit spinning forever.
+            startWhenModelReady = true
+            _state.value = RecordingState.Transcribing
+            if (!isLoadingModel) loadModel()
+            return
+        }
+
+        beginListening(loadedModel)
     }
 
     /**
-     * Called when the user taps the Stop button from [RecordingState.Recording].
-     * Stops the timer and tells the recognizer to finalise its current segment.
-     * The state advances to [RecordingState.Transcribing] and will move to
-     * [RecordingState.Done] once [RecognitionListener.onResults] fires.
+     * Called when the user taps Stop while recording. Advances to
+     * [RecordingState.Transcribing]; Vosk then delivers the final chunk via
+     * [onFinalResult], which moves us to [RecordingState.Done].
      */
     fun stopRecording() {
         if (_state.value != RecordingState.Recording) return
         timerJob?.cancel()
         _state.value = RecordingState.Transcribing
-        speechRecognizer?.stopListening()
+        // stop() flushes the recogniser and triggers onFinalResult.
+        speechService?.stop()
     }
 
-    /**
-     * Resets to [RecordingState.Idle] so the user can record again.
-     * Cleans up any leftover recognizer or timer state.
-     */
+    /** Resets to [RecordingState.Idle] so the user can record again. */
     fun reset() {
         timerJob?.cancel()
-        speechRecognizer?.cancel()
-        partialText = ""
+        speechService?.cancel()
+        accumulatedText = ""
+        startWhenModelReady = false
         _elapsedSeconds.value = 0
         _state.value = RecordingState.Idle
     }
 
     // ── Internal helpers ────────────────────────────────────────────────────
+
+    private fun loadModel() {
+        isLoadingModel = true
+        StorageService.unpack(
+            getApplication(),
+            "model-en-us",
+            "vosk-model",
+            { unpacked ->
+                isLoadingModel = false
+                model = unpacked
+                // If the user tapped Record while we were loading, start now.
+                if (startWhenModelReady) {
+                    startWhenModelReady = false
+                    beginListening(unpacked)
+                }
+            },
+            { exception ->
+                isLoadingModel = false
+                startWhenModelReady = false
+                _state.value = RecordingState.Error(
+                    "Couldn't load speech model: ${exception.message}"
+                )
+            },
+        )
+    }
+
+    private fun beginListening(model: Model) {
+        try {
+            val recognizer = Recognizer(model, SAMPLE_RATE)
+            val service = SpeechService(recognizer, SAMPLE_RATE)
+            speechService = service
+            service.startListening(recognitionListener)
+            _state.value = RecordingState.Recording
+            startTimer()
+        } catch (e: Exception) {
+            _state.value = RecordingState.Error("Couldn't start microphone: ${e.message}")
+        }
+    }
 
     private fun startTimer() {
         timerJob = viewModelScope.launch {
@@ -124,78 +191,69 @@ class CaptureViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun startSpeechRecognizer() {
-        val context = getApplication<Application>()
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
-            setRecognitionListener(captureListener)
+    /** Joins committed text with [current], ignoring blank pieces. */
+    private fun combined(current: String): String =
+        listOf(accumulatedText, current).filter { it.isNotBlank() }.joinToString(" ").trim()
+
+    /** Extracts the value of a JSON string field from a Vosk hypothesis. */
+    private fun parseField(json: String?, field: String): String =
+        try {
+            if (json.isNullOrBlank()) "" else JSONObject(json).optString(field, "")
+        } catch (_: Exception) {
+            ""
         }
 
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            // Extend silence thresholds so long pauses mid-sentence don't cut off recording.
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 60_000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 60_000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 0L)
-        }
-        speechRecognizer?.startListening(intent)
-    }
-
-    private val captureListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
-        override fun onBeginningOfSpeech() = Unit
-        override fun onRmsChanged(rmsdB: Float) = Unit
-        override fun onBufferReceived(buffer: ByteArray?) = Unit
-        override fun onEndOfSpeech() = Unit
-        override fun onEvent(eventType: Int, params: Bundle?) = Unit
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            // Update our local copy of partial text; the UI reads it from state on Done.
-            partialText = partialResults
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull() ?: partialText
+    private val recognitionListener = object : RecognitionListener {
+        // A chunk was finalised (Vosk detected an internal pause). Bank it.
+        override fun onResult(hypothesis: String?) {
+            val text = parseField(hypothesis, "text")
+            if (text.isNotBlank()) accumulatedText = combined(text)
         }
 
-        override fun onResults(results: Bundle?) {
-            val text = results
-                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?: partialText.takeIf { it.isNotBlank() }
-                ?: "No speech detected."
+        // The full session's final chunk after stop(). Finish up.
+        override fun onFinalResult(hypothesis: String?) {
+            val text = parseField(hypothesis, "text")
+            val finalText = combined(text).ifBlank { "No speech detected." }
+            accumulatedText = ""
             timerJob?.cancel()
-            _state.value = RecordingState.Done(text)
+            speechService?.shutdown()
+            speechService = null
+            _state.value = RecordingState.Done(finalText)
         }
 
-        override fun onError(error: Int) {
-            val message = when (error) {
-                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
-                SpeechRecognizer.ERROR_CLIENT -> "Client error – try again"
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
-                SpeechRecognizer.ERROR_NETWORK -> "Network error"
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network timeout"
-                SpeechRecognizer.ERROR_NO_MATCH -> "No speech match found"
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Recognizer is busy"
-                SpeechRecognizer.ERROR_SERVER -> "Server error"
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected"
-                else -> "Unknown error ($error)"
-            }
+        // Live partial guesses – not shown in the UI, but available if needed later.
+        override fun onPartialResult(hypothesis: String?) = Unit
+
+        override fun onError(exception: Exception?) {
             timerJob?.cancel()
-            // If the user already tapped Stop we have partial text – show it.
-            if (_state.value == RecordingState.Transcribing && partialText.isNotBlank()) {
-                _state.value = RecordingState.Done(partialText)
+            speechService?.shutdown()
+            speechService = null
+            val kept = combined("")
+            _state.value = if (kept.isNotBlank()) {
+                accumulatedText = ""
+                RecordingState.Done(kept)
             } else {
-                _state.value = RecordingState.Error(message)
+                RecordingState.Error("Recognition error: ${exception?.message ?: "unknown"}")
             }
+        }
+
+        override fun onTimeout() {
+            // Treat as a stop request; finalise whatever we have.
+            stopRecording()
         }
     }
 
     override fun onCleared() {
         super.onCleared()
         timerJob?.cancel()
-        speechRecognizer?.destroy()
+        speechService?.shutdown()
+        speechService = null
+        model?.close()
+        model = null
+    }
+
+    private companion object {
+        /** Vosk small English model expects 16 kHz mono audio. */
+        const val SAMPLE_RATE = 16_000.0f
     }
 }
